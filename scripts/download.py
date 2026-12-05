@@ -1,9 +1,11 @@
-"""Resumable multi-threaded downloader.
+"""Resumable multi-threaded downloader for Qwen4-35B-A3B GGUF quants.
 
-Works with ModelScope and Hugging Face mirrors. Some CDNs answer HEAD without
+    python download.py iq1s     # recommended: Unsloth UD-IQ1_S (19.8 GiB, 2 shards)
+    python download.py q4km     # baseline: official Q4_K_M (33.5 GiB)
+    python download.py all
+
+Works with ModelScope and the HF mirror. Some CDNs answer HEAD without
 Content-Length, so the size falls back to a one-byte range request.
-
-    python download.py
 """
 import json
 import os
@@ -13,16 +15,31 @@ import threading
 import time
 import urllib.request
 
-REPO = 'ggml-org/Qwen4-35B-A3B-GGUF'
-FILE = 'Qwen4-35B-A3B-Q4_K_M.gguf'                       # ~34 GB
-MIRRORS = [
-    f'https://modelscope.cn/models/{REPO}/resolve/master/{FILE}',
-    f'https://hf-mirror.com/{REPO}/resolve/main/{FILE}',
-]
+TARGETS = {
+    'iq1s': {
+        'dir': 'UD-IQ1_S',
+        'files': [
+            'Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf',
+            'Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf',
+        ],
+        'urls': [
+            'https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-IQ1_S/{f}',
+            'https://hf-mirror.com/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ1_S/{f}',
+        ],
+    },
+    'q4km': {
+        'dir': '',
+        'files': ['Qwen4-35B-A3B-Q4_K_M.gguf'],
+        'urls': [
+            'https://modelscope.cn/models/ggml-org/Qwen4-35B-A3B-GGUF/resolve/master/{f}',
+            'https://hf-mirror.com/ggml-org/Qwen4-35B-A3B-GGUF/resolve/main/{f}',
+        ],
+    },
+}
 
-DEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', FILE)
-DEST = os.path.normpath(DEST)
-WORKERS = 8
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, '..'))
+WORKERS = 10
 CHUNK = 64 * 1024 * 1024
 UA = {'User-Agent': 'qwen4-8gb-recipe'}
 
@@ -41,124 +58,101 @@ def head_size(url):
         content_range = r.headers.get('Content-Range') or ''
         if '/' in content_range and content_range.rsplit('/', 1)[-1].strip().isdigit():
             return int(content_range.rsplit('/', 1)[-1])
-    raise RuntimeError('cannot determine remote size')
+    raise RuntimeError('cannot determine size of ' + url)
 
 
-def pick_mirror():
-    for url in MIRRORS:
+def fetch(url, dest, size):
+    """Download with N parallel range requests, resumable across runs."""
+    part = dest + '.parts.json'
+    state = {'url': url, 'size': size, 'done': []}
+    if os.path.exists(part):
         try:
-            return url, head_size(url)
-        except Exception as error:
-            print(f'mirror unavailable: {url.split("/")[2]} ({error})', flush=True)
-    raise SystemExit('no mirror answered')
+            old = json.load(open(part))
+            if old.get('url') == url and old.get('size') == size:
+                state = old
+        except Exception:
+            pass
+    done = set(state['done'])
+    chunks = [(i, min(CHUNK, size - i * CHUNK)) for i in range((size + CHUNK - 1) // CHUNK)]
+    todo = [c for c in chunks if c[0] not in done]
+    if not todo:
+        print('already complete:', os.path.basename(dest))
+        return
+    lock = threading.Lock()
+    q = queue.Queue()
+    for c in todo:
+        q.put(c)
+    with open(dest, 'r+b' if os.path.exists(dest) else 'wb') as f:
+        f.truncate(size)
+
+    def worker():
+        while True:
+            try:
+                idx, length = q.get_nowait()
+            except queue.Empty:
+                return
+            start = idx * CHUNK
+            end = start + length - 1
+            for attempt in range(6):
+                try:
+                    req = urllib.request.Request(url, headers={**UA, 'Range': f'bytes={start}-{end}'})
+                    with urllib.request.urlopen(req, timeout=180) as r:
+                        data = r.read()
+                    if len(data) != length:
+                        raise IOError('short read %d/%d' % (len(data), length))
+                    with lock:
+                        with open(dest, 'r+b') as f:
+                            f.seek(start)
+                            f.write(data)
+                        done.add(idx)
+                        state['done'] = sorted(done)
+                        json.dump(state, open(part, 'w'))
+                    break
+                except Exception as e:
+                    if attempt == 5:
+                        print('FAILED chunk %d: %s' % (idx, e))
+                    else:
+                        time.sleep(1.5 * (attempt + 1))
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(WORKERS)]
+    for t in threads:
+        t.start()
+    t0 = time.time()
+    while any(t.is_alive() for t in threads):
+        time.sleep(2)
+        print('  %.1f%%  %.2f GiB  %.1f MB/s' % (100.0 * len(done) / len(chunks),
+              len(done) * CHUNK / 2**30, len(done) * CHUNK / 2**20 / max(time.time() - t0, 1)), flush=True)
+    for t in threads:
+        t.join()
+    print('done:', dest, '%.2f GiB' % (os.path.getsize(dest) / 2**30))
 
 
-URL, TOTAL = pick_mirror()
-STATE = DEST + '.parts.json'
-NCHUNKS = (TOTAL + CHUNK - 1) // CHUNK
-print(f'from {URL.split("/")[2]}  total={TOTAL} ({TOTAL/1073741824:.2f} GiB)  chunks={NCHUNKS}', flush=True)
-
-done = {}
-if os.path.exists(STATE):
-    try:
-        state = json.load(open(STATE))
-        if state.get('total') == TOTAL:
-            done = {int(k): v for k, v in state.get('done', {}).items()}
-    except Exception:
-        done = {}
-print(f'resume: {len(done)}/{NCHUNKS} chunks present', flush=True)
-
-if not os.path.exists(DEST) or os.path.getsize(DEST) != TOTAL:
-    os.makedirs(os.path.dirname(DEST), exist_ok=True)
-    with open(DEST, 'wb') as handle:
-        handle.truncate(TOTAL)
-
-lock = threading.Lock()
-progress = {'bytes': sum(done.values())}
-save_lock = threading.Lock()
-todo = queue.Queue()
-for index in range(NCHUNKS):
-    if index not in done:
-        todo.put(index)
+def main():
+    which = sys.argv[1] if len(sys.argv) > 1 else 'iq1s'
+    keys = list(TARGETS) if which == 'all' else [which]
+    for key in keys:
+        if key not in TARGETS:
+            raise SystemExit('unknown target: ' + key)
+        spec = TARGETS[key]
+        outdir = os.path.join(ROOT, spec['dir']) if spec['dir'] else ROOT
+        os.makedirs(outdir, exist_ok=True)
+        for name in spec['files']:
+            dest = os.path.join(outdir, name)
+            if os.path.exists(dest) and os.path.getsize(dest) > 100 * 2**20:
+                print('skip (present):', name)
+                continue
+            last = None
+            for tpl in spec['urls']:
+                url = tpl.format(f=name)
+                try:
+                    size = head_size(url)
+                    break
+                except Exception as e:
+                    last = e
+            else:
+                raise SystemExit('cannot resolve %s: %s' % (name, last))
+            fetch(url, dest, size)
 
 
-def save_state():
-    with save_lock:
-        tmp = STATE + '.tmp'
-        json.dump({'total': TOTAL, 'done': {str(k): v for k, v in done.items()}}, open(tmp, 'w'))
-        os.replace(tmp, STATE)
-
-
-def fetch(index):
-    start = index * CHUNK
-    end = min(start + CHUNK, TOTAL) - 1
-    want = end - start + 1
-    for attempt in range(1, 9):
-        have = 0
-        try:
-            req = urllib.request.Request(URL, headers={**UA, 'Range': f'bytes={start}-{end}'})
-            with urllib.request.urlopen(req, timeout=90) as response:
-                if response.status != 206:
-                    raise RuntimeError(f'status {response.status}')
-                with open(DEST, 'r+b') as handle:
-                    handle.seek(start)
-                    while have < want:
-                        block = response.read(min(1 << 20, want - have))
-                        if not block:
-                            break
-                        handle.write(block)
-                        have += len(block)
-                        with lock:
-                            progress['bytes'] += len(block)
-            if have != want:
-                raise RuntimeError(f'short read {have}/{want}')
-            with lock:
-                done[index] = want
-            save_state()
-            return
-        except Exception as error:
-            if have:
-                with lock:
-                    progress['bytes'] -= have
-            if attempt == 8:
-                print(f'  chunk {index} gave up: {error}', flush=True)
-            time.sleep(min(1.5 * attempt, 8))
-
-
-def worker():
-    while True:
-        try:
-            index = todo.get_nowait()
-        except queue.Empty:
-            return
-        fetch(index)
-
-
-workers = [threading.Thread(target=worker, daemon=True) for _ in range(WORKERS)]
-started = time.time()
-for thread in workers:
-    thread.start()
-last = 0.0
-while any(thread.is_alive() for thread in workers):
-    time.sleep(3)
-    now = time.time()
-    if now - last > 6:
-        last = now
-        with lock:
-            transferred = progress['bytes']
-        speed = transferred / max(now - started, 1) / 1048576
-        eta = (TOTAL - transferred) / max(transferred / max(now - started, 1), 1) / 60
-        print(f'  {transferred*100/TOTAL:5.1f}%  {transferred/1073741824:5.2f}/{TOTAL/1073741824:.2f} GiB'
-              f'  {speed:5.1f} MB/s  ETA {eta:3.0f} min', flush=True)
-for thread in workers:
-    thread.join()
-
-missing = [i for i in range(NCHUNKS) if i not in done]
-if missing:
-    raise SystemExit(f'incomplete: {len(missing)} chunks missing, rerun to resume')
-with open(DEST, 'rb') as handle:
-    if handle.read(4) != b'GGUF':
-        raise SystemExit('file is not a GGUF')
-if os.path.exists(STATE):
-    os.remove(STATE)
-print(f'done: {DEST}', flush=True)
+if __name__ == '__main__':
+    main()
