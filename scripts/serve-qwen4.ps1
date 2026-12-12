@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B launcher for RTX 4060 8GB (sm_89).
 #   -Profile Fast : 32K/64K window, expert VRAM cache + MTP self-speculation
 #                   measured 92.7 t/s @32K / 94.7 t/s @64K on this machine
-#   -Profile 1M   : 1048576 window, main KV in host RAM, sparse indexer kept in VRAM
-#                   measured 24.0 / 24.6 t/s (speed decays as the context fills)
+#   -Profile 1M   : 1048576 window, main KV in host RAM, sparse indexer + recurrent
+#                   state kept in VRAM
+#                   measured 42.5 / 43.5 / 43.6 t/s (speed decays as the context fills)
 param(
   [ValidateSet("Fast","1M")] [string]$Profile = "Fast",
   [int]$Ctx = 0,
@@ -44,8 +45,15 @@ if ($Profile -eq "1M" -and -not $KvOnGpu) {
   # Main KV -> host RAM (-nkvo) frees 5760 MiB of VRAM, but the sparse indexer
   # follows it to host RAM and the per-token index scan collapses to 1.8 t/s.
   # LLAMA_IDX_KV_VRAM=1 keeps only the indexer KV on the GPU (local patch).
+  #
+  # The 41-layer hybrid stack also has a recurrent state cache that reuses the
+  # same offload flag: with -nkvo it lands in host RAM too and every token pays
+  # hundreds of CPU<->GPU synchronisations (sched split count 42 -> 226).
+  # LLAMA_RS_CACHE_VRAM=1 pins that state on the GPU: 64K 25 -> 57 t/s,
+  # 1M 24 -> 43 t/s (local patch, docs/1M-SPEED.zh-CN.md section 4.2).
   $a += "-nkvo"
   $env:LLAMA_IDX_KV_VRAM = "1"
+  $env:LLAMA_RS_CACHE_VRAM = "1"
 }
 if (-not $NoMtp) { $a += @("--spec-type","draft-mtp","--spec-draft-n-max","1") }
 

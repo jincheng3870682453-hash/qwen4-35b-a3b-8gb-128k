@@ -11,21 +11,40 @@
 | **极速档** | 32,768 | **89.0 / 92.7 t/s** | `-ncmoe 39 --moe-cache-mib 4096 -lm none -ctxcp 0 --spec-type draft-mtp` |
 | **极速档** | 65,536 | **89.9 / 94.7 t/s** | 同上，窗口 64K（本机实测最快） |
 | 长文档档 | 524,288 | **54.4 / 55.4 t/s** | 同上 + `-ub 128`，cache 降到 1024 |
-| **1M 档** | 1,048,576 | **24.0 / 24.6 t/s** | `-nkvo` + `LLAMA_IDX_KV_VRAM=1` + `-ub 128`（独立复测 25.8 / 26.4） |
-| **1M 档验收** | 1,048,576 | 7.69 t/s（填充 42,630 token 后） | **needle 检索成功**：答案 `VG-2026-0917` |
+| **1M 档（本轮补丁后）** | 1,048,576 | **42.5 / 43.5 / 43.6 t/s**（3 轮，空上下文） | `-nkvo` + `LLAMA_IDX_KV_VRAM=1` + **`LLAMA_RS_CACHE_VRAM=1`** |
+| 1M 档（补丁前） | 1,048,576 | 24.0 / 24.6 t/s | 同上，但**没有** `LLAMA_RS_CACHE_VRAM=1`（状态缓存随 KV 落主存） |
+| **1M 档验收** | 1,048,576 | **9.55 t/s**（填充 42,630 token 后） | **needle 检索成功**：答案 `VG-2026-0917`（补丁前 7.69 t/s） |
 
-起点是这一轮开始前的实测：**29.3 t/s（128K）/ 42.4 t/s（32K）/ 14.1 t/s（1M）**。
+> 本轮（第二轮攻击）结论：**1M 档解码从 24 t/s 提到 43 t/s（+79%）**，
+> 关键不是显卡，而是**递归状态缓存被 `-nkvo` 一起赶到了主存**（§4.2）。
+> 1M 档的 needle 验收仍然通过，prefill 129.9 → 160.1 t/s。
+
+第一轮开始前的起点实测：**29.3 t/s（128K）/ 42.4 t/s（32K）/ 14.1 t/s（1M）**。
 
 **一句话结论**：**100 t/s 没有达成**，本机实测上限是 64K 窗口的 **94.7 t/s**（32K 窗口 92.7 t/s），差 5.3%；
 破百的三条候选路线（ngram 投机、加深 MTP 草稿、Q4_K_M 高智商档）**全部实测过、全部没有超过 MTP 自投机**（§6）。
-而**「1M 窗口」与「100 t/s」在同一时刻更不可能同时成立**——1M 档在 53,820 token 填充下已经掉到 **7.1 t/s**，
+而**「1M 窗口」与「100 t/s」在同一时刻更不可能同时成立**——1M 档在 42,630 token 填充下掉到 **9.55 t/s**，
 这是 DSA 稀疏索引器「每 token 全扫全部 block」的固有成本，与显卡、量化档位、调度策略都无关（§5 有实测曲线）。
 本机（RTX 4060 8GB + PCIe Gen3 x8 + DDR4-3200）的现实最优解是**双档并存**：
 
 - **日常对话档**：64K 窗口 / 最好 **94.7 t/s**（15 轮中位 67.8，见 §8；`scripts\run-64k-fast.cmd`）
-- **长文档档**：1M 窗口 / 24 t/s 起步，速度随填充量线性打折（`scripts\run-1m.cmd`）
+- **长文档档**：1M 窗口 / **43 t/s 起步**（本轮补丁后），速度随填充量线性打折（`scripts\run-1m.cmd`）
 
-四个关键机制（三个来自引擎已有能力只改参数，一个是我们新增的 6 行补丁）：
+本轮第二轮攻击把 1M 档从 **24 t/s 抬到 43 t/s**，新增四个机制（§4）：
+
+5. **递归状态缓存留在显存**（`LLAMA_RS_CACHE_VRAM=1`，本轮新增 8 行补丁）：
+   `-nkvo` 会让 KV **和** 41 层递归状态一起落主存，decode 每 token 要把 66 MiB 状态在 CPU↔GPU 之间来回搬，
+   实测调度切分数从 42 涨到 **226**（每 token 几百次同步）。让状态留在显卡后，64K 档 **25 → 57 t/s**，
+   1M 档 **24 → 43 t/s**。
+6. **主 KV 落主存 + 注意力仍在显卡**（`LLAMA_KV_HOST_MAPPED=1`，本轮新增 ~90 行 CUDA 补丁）：
+   新增「CUDA_Host_Mapped」缓冲类型（`cudaHostAlloc(Portable|Mapped)`，host 指针 == device 指针），
+   让 5760 MiB 的主 KV 待在主存、却能被显卡的稀疏注意力直接零拷贝读取。
+   数值正确性已验证：与「KV 在显存」的参考路径**输出逐字节相同**（§4.3）。
+7. **稀疏选中行数可调**（`LLAMA_INDEXER_TOP_K=<n>`，本轮新增 13 行补丁）：
+   DSA 索引器每 token 选中的行数（默认 2048）可覆盖，是速度/召回的旋钮：1M 档 5K 填充时 **17.7 → 25.4 t/s**。
+8. **1M needle 验收复跑**：答案仍是 `VG-2026-0917`，decode 7.69 → **9.55 t/s**，prefill 129.9 → **160.1 t/s**。
+
+> 上一轮（第一轮攻击）的四个关键机制（三个来自引擎已有能力只改参数，一个是我们新增的 6 行补丁）：
 
 1. **专家级 VRAM 缓存**（`--moe-cache-mib` + `-lm none`）：把 DDR4 上的 MoE 专家热集缓存到显卡，
    decode **29.3 → 52 t/s（+80%）**。之前判定"moe-cache 负收益"是错的——那次没加 `-lm none`，
@@ -146,6 +165,110 @@ GGUF 元数据里 `qwen4exp.nextn_predict_layers = 1`，张量表里存在 `blk.
 3. **压缩计算缓冲**（`-ub`）：1M 下的 4114.80 MiB 计算缓冲是按满容量（`n_pool_max`）预留的最坏情况图，
    缩小 ubatch 可以压掉它。
 
+### 4.2 第二轮发现：真正拖垮 1M 的不是 KV，是**递归状态缓存**
+
+上一轮把主 KV 赶到主存（`-nkvo`）之后，1M 档上出现了两个反常现象：
+
+- **KV 放在哪几乎不影响速度**：64K 档主 KV 在主存 57 t/s、在显存 68 t/s，
+  差 19%；按常理"KV 落主存要过 PCIe"应该差好几倍——说明**注意力根本不是瓶颈**；
+- 调度日志里 `CPU_UNIFIED` 切分数从 42 涨到 **226**（每 token 几百次 CPU↔GPU 同步）。
+
+根因在 `src/llama-memory-recurrent.cpp`：**41 层里有 30 层是线性/递归层，它们的状态缓存复用了同一个
+`offload` 标志**。`-nkvo` 把 KV 落主存时，66.45 MiB 的递归状态也跟着落主存，
+于是每个 token 都要在 CPU↔GPU 之间来回搬状态、做几百次同步。
+
+补丁（`src/llama-memory-recurrent.cpp`，8 行）让状态缓存无视 `offload`、始终留在显卡：
+
+```cpp
+const bool rs_cache_vram = getenv("LLAMA_RS_CACHE_VRAM") != nullptr;
+...
+if (offload || rs_cache_vram) {
+    buft = ggml_backend_dev_buffer_type(model.dev_layer(i));
+}
+```
+
+64K 档四象限实测（479 token 提示 / 512 token 生成 / 2 轮，`-lv 5`）：
+
+| 主 KV | 递归状态 | decode t/s | 切分数 pp/tg |
+|---|---|---|---|
+| 显存 | 显存 | **68.15 / 68.78** | 122 / 42 |
+| 主存（CPU 注意力） | **显存** | **57.06 / 54.44** | 182 / 112 |
+| 主存（零拷贝 GPU 注意力） | **显存** | 52.54 / 51.16 | 122 / 42 |
+| 主存（CPU 注意力） | 主存（旧行为） | 24.29 / 23.64 | 306 / 226 |
+
+**同一份 KV 只换状态缓存的位置：25 → 57 t/s（+128%）**。1M 档同理：24.0 → **43 t/s（+79%）**。
+这条补丁是本轮 1M 提速的主要来源，也是整个报告里性价比最高的一处改动。
+（原始数据：`D:\llm\work\scan22.ps1` / `scan22.csv` / `fill-cpu-vram.err`）
+
+### 4.3 主 KV 落主存、注意力仍然留在显卡（零拷贝 host-mapped KV）
+
+DSA 稀疏注意力的注意力核在显卡上，它的输入是**索引器挑出来的那几千行**。
+只要 KV 在主存，这些行就得逐行过 PCIe；1M 档 KV 有 5760 MiB，显存根本放不下，
+所以上一轮只能把整个注意力节点调度到 CPU（`ggml_backend_sched_backend_from_buffer()` 按 buffer type 选后端）。
+
+本轮新增一种 CUDA 缓冲类型 **CUDA_Host_Mapped**（`ggml/src/ggml-cuda/ggml-cuda.cu`，~90 行）：
+用 `cudaHostAlloc(Portable|Mapped)` 分配**锁页内存**，**host 指针 == device 指针**，
+于是主 KV 物理上在主存（不占显存），显卡的注意力核却能像读显存一样直接读它。
+
+- `LLAMA_KV_HOST_MAPPED=1` → `src/llama-kv-cache.cpp` 把 KV cache 的 buffer type 换成它；
+- 分配失败时自动回退到普通 CPU buffer（不会崩）。
+
+**正确性验证**（64K 窗口、18,041 token 提示、79 token 贪心生成，比较回复的 SHA256）：
+
+| 配置 | 回复 SHA256（前 32 位） | 长度 |
+|---|---|---|
+| KV 在显存（GPU 注意力，参考路径） | `9f47ecfca03d1b4ce31d0c1510cf0fd6` | 86 |
+| KV 零拷贝主存（GPU 注意力） | `9f47ecfca03d1b4ce31d0c1510cf0fd6` | 86 |
+| KV 普通主存（CPU 注意力） | `1464156d6a6838326dbee82e70f94bc7` | 87 |
+
+**零拷贝路径与显存参考路径逐字节相同**；CPU 注意力差最后一个 token，
+原因是显卡路径会把 q4_0 的 K/V 转成 f16 再走 tensor core，CPU 路径用 f32 vec_dot，
+贪心解码在近似平局处分叉——属于预期的数值差异，不是缺陷。
+（复现脚本：`D:\llm\work\test_correct.ps1` + `bench_reply.py`）
+
+**但零拷贝不是免费的**：1M 档起不来（`cudaMalloc failed: out of memory`）。
+实测 1M 档的显存分账（`LLAMA_KV_HOST_MAPPED=1`）：
+
+| 项 | 大小 | 说明 |
+|---|---|---|
+| 模型 | 1529.02 MiB | VRAM |
+| MoE 专家热集缓存 | 2047.50 MiB | VRAM（`--moe-cache-mib 2048`） |
+| 索引器 KV（主） | 1440.00 MiB | VRAM |
+| 索引器 KV（MTP 草稿） | 512.00 MiB | VRAM |
+| 递归状态 | 66.45 MiB | VRAM |
+| 计算缓冲（主 / 草稿） | 2167.67 / 2348 MiB | VRAM |
+
+合计 > 8 GB。把 MoE 缓存压到 512 MiB、prefill batch 压到 32 之后能起来（显存 7725 / 8188 MiB），
+但 **MTP 草稿上下文的 2048 MiB KV 锁页内存申请失败**（pinned 池已被模型的 7760 MiB + 主 KV 的 5760 MiB 占满），
+草稿注意力回落到 CPU，于是 25K 填充时只有 **5.12 t/s**。
+结论：**零拷贝是打通「1M 档注意力留在显卡」的必要机制，但本机 8GB + 31.8GB 内存还差一档**（§8 风险）。
+
+### 4.4 稀疏选中行数可调（`LLAMA_INDEXER_TOP_K`）
+
+DSA 索引器每 token 从全部 block 里挑 `top_k`（2048）个 token 参与注意力。
+本轮在 `src/models/qwen4exp.cpp` 加了环境变量覆盖（必须是 `kpool=4` 的倍数）：
+
+```cpp
+if (const char * env = getenv("LLAMA_INDEXER_TOP_K")) {
+    const int64_t top_k = std::atoi(env);
+    hparams.indexer_top_k = top_k;
+}
+```
+
+1M 档（主 KV 落主存、状态在显存）实测：
+
+| top_k | 5,002 token 填充 | 29,962 token 填充 |
+|---|---|---|
+| 2048（默认） | 17.74 t/s | 11.27 t/s |
+| 512 | **25.36 t/s** | 11.66 t/s |
+| 256 | **25.51 t/s** | 12.07 t/s |
+
+即：**召回换速度**。5K 填充时把选中行从 2048 砍到 512 提速 43%；
+填充变大后收益变小，因为瓶颈转移到了掩码扫描（每 token 仍要扫过全部历史块）。
+注意：上一轮在 64K 档扫过同样的旋钮，结论是「2048/1024/512/256 无差别」——
+那是因为当时**状态缓存还在主存**，226 次切分把差异全吃掉了；状态修好之后这个旋钮才显出作用。
+（原始数据：`D:\llm\work\scan23.csv`）
+
 ## 5. 上下文深度阶梯（实测）
 
 统一参数：`-ngl 99 -t 12 -cmoe --moe-cache-mib N -lm none -ctxcp 0 --spec-type draft-mtp --spec-draft-n-max 1 -ctk q4_0 -ctv q4_0`，
@@ -159,7 +282,8 @@ GGUF 元数据里 `qwen4exp.nextn_predict_layers = 1`，张量表里存在 `blk.
 | 131,072 | cmoe + cache 3072 | 54.1 / 55.6 | 7843 MiB | 未用 ncmoe39 配方 |
 | 262,144 | cmoe + cache 2048, `-ub 128` | 60.0 / 62.6 | 6949 MiB | 未开 MTP |
 | 524,288 | cmoe + cache 1024, `-ub 128` | **54.4 / 55.4** | 7703 MiB | 开 MTP |
-| **1,048,576** | cmoe + cache 2048, `-nkvo`, `-ub 128`, `LLAMA_IDX_KV_VRAM=1` | **24.0 / 24.6**（另测 25.8 / 26.4） | 7794 MiB | **KV 落内存 + 索引器留显存** |
+| **1,048,576** | cmoe + cache 2048, `-nkvo`, `-ub 128`, `LLAMA_IDX_KV_VRAM=1` | **24.0 / 24.6**（另测 25.8 / 26.4） | 7794 MiB | **KV 落内存 + 索引器留显存**（第一轮） |
+| **1,048,576** | 同上 **+ `LLAMA_RS_CACHE_VRAM=1`** | **42.5 / 43.5 / 43.6**（3 轮） | 7840 MiB | **第二轮：递归状态也留在显存** |
 
 对照：同一套 32K 参数**关掉 MTP** 只有 **65.0 / 64.2 t/s**，即 MTP 自投机贡献 **+43%**。
 
@@ -180,7 +304,9 @@ GGUF 元数据里 `qwen4exp.nextn_predict_layers = 1`，张量表里存在 `blk.
 ### 1M 档的解码速度随「实际填充量」衰减
 
 1M 窗口只是**容量上限**；真正的解码成本取决于已经塞进上下文多少 token
-（每 token 都要让稀疏索引器扫一遍全部 block）。1M 档实测：
+（每 token 都要让稀疏索引器扫一遍全部 block）。
+
+**第一轮（状态缓存还在主存）**：
 
 | 上下文实际填充 | prefill | decode t/s |
 |---|---|---|
@@ -189,11 +315,24 @@ GGUF 元数据里 `qwen4exp.nextn_predict_layers = 1`，张量表里存在 `blk.
 | 13,500 tok | 178.7 t/s | 15.4 |
 | **53,820 tok** | 164.3 t/s | **7.1** |
 
-趋势已经实测到 **53,820 token → 7.1 t/s**，**真正塞满 1M token 时解码会掉到个位数甚至更低**——
-这是 DSA 稀疏注意力的固有成本（索引器每 token 全扫），不是配置问题。
-对照参考实现：在**更强硬件**（Blackwell + DDR5-4800 + 8P/8E）上 1M 档也只有 37.3 t/s，
-本机 24 t/s 属于同一量级，不存在配置层面的遗漏。
-所以 1M 档的正确用法是：**窗口开到 1M 保证不炸，实际长文档靠预填充，生成速度按填充量打折**。
+**第二轮（`LLAMA_RS_CACHE_VRAM=1`，状态留在显存；64 token 生成，单轮）**：
+
+| 上下文实际填充 | prefill | decode t/s |
+|---|---|---|
+| 479 tok | 129~132 t/s | **42.46 / 43.51 / 43.64**（3 轮） |
+| 5,002 tok | 145.7 t/s | **17.74**（top_k=2048）/ **25.36**（top_k=512） |
+| 29,962 tok | 155.4 t/s | **11.27**（top_k=2048）/ **11.66**（top_k=512） |
+| 42,630 tok（needle 验收） | 160.1 t/s | **9.55** |
+
+两条曲线的形状一致（斜率约 **1.9 ms / 1000 token 填充**），但**整条曲线被抬高了**：
+在 479 token 处 +79%，在 28K 处 +205%（3.69 → 11.27 t/s）。
+也就是说，第一轮把 1M 档的速度归因于「DSA 索引器每 token 全扫的固有成本」是**不完整的**——
+那个「固有成本」里混着递归状态每 token 的 CPU↔GPU 往返。
+
+剩下的斜率来自**每 token 仍要扫过全部历史块**（掩码 + 索引打分），
+这部分与显卡、量化档位都无关。`LLAMA_INDEXER_TOP_K` 能削掉其中一部分（见 §4.4）。
+对照参考实现：在**更强硬件**（Blackwell + DDR5-4800 + 8P/8E）上 1M 档也只有 37.3 t/s。
+所以 1M 档的正确用法依然是：**窗口开到 1M 保证不炸，实际长文档靠预填充，生成速度按填充量打折**。
 
 ### 1M 档的对照组
 
@@ -202,23 +341,26 @@ GGUF 元数据里 `qwen4exp.nextn_predict_layers = 1`，张量表里存在 `blk.
 | 旧配方（1M，KV 全在显存，全部专家在 CPU） | 14.1 |
 | 1M + `-nkvo`（KV 与索引器都落内存） | **1.8** |
 | 1M + `-nkvo` + 索引器留显存补丁 + `-ctxcp 0` | **24.4 / 25.1** |
+| 1M + 上述 + **递归状态留显存**（`LLAMA_RS_CACHE_VRAM=1`） | **42.5 / 43.5 / 43.6** |
 
 第二行说明为什么必须打补丁：`-nkvo` 会把索引器 cache 一起搬到主存，
-每 token 的稀疏索引扫描变成走 PCIe，速度掉到 1.8 t/s。
+每 token 的稀疏索引扫描变成走 PCIe，速度掉到 1.8 t/s；
+第四行则说明：**光把 KV 搬走还不够，递归状态也必须单独留在显卡**。
 
 ### 1M 档的 needle 验收（通过）
 
 `scripts\needle_long.py` 在 1M 档上做检索验收：把设备序列号埋进长篇文本中段，
 再问「上面文本中提到的设备序列号是什么」。
 
-| 项目 | 实测值 |
-|---|---|
-| 文本长度 | 42,630 字符（`est_tokens=42630`） |
-| 答案 | **`VG-2026-0917`**（与埋入值一致） |
-| `NEEDLE_FOUND` | **True** |
-| 速度 | prefill 129.9 t/s / decode 7.69 t/s / wall 193.8 s |
+| 项目 | 第一轮 | **第二轮（状态留显存）** |
+|---|---|---|
+| 文本长度 | 42,630 字符（`est_tokens=42630`） | 42,630 字符（`est_tokens=42630`） |
+| 答案 | **`VG-2026-0917`** | **`VG-2026-0917`**（一致） |
+| `NEEDLE_FOUND` | **True** | **True** |
+| 速度 | prefill 129.9 t/s / decode 7.69 t/s / wall 193.8 s | **prefill 160.1 t/s / decode 9.55 t/s / wall 364.5 s** |
 
 结论：**1M 窗口 + needle 检索在 8GB 卡上是真实可用的**，代价是长上下文下的解码速度（§5 填充量曲线）。
+第二轮补丁后**答案没有变化**，速度提升 23%，说明 1M 档的检索能力没有被优化破坏。
 
 ## 6. 破百验证：三条路线都实测过
 
@@ -301,12 +443,31 @@ D ggml_cuda_host_malloc: failed to allocate 4086.00 MiB of pinned memory: out of
 # 极速档（32K / 92.7 t/s；窗口换成 65536 即 64K 档）
 powershell -File scripts\serve-qwen4.ps1 -Profile Fast -Ctx 32768 -CacheMib 4096
 
-# 1M 档（需要打好补丁的 llama.dll；脚本会自动设置 LLAMA_IDX_KV_VRAM=1）
+# 1M 档（需要打好补丁的 llama-server；脚本会自动设置
+#        LLAMA_IDX_KV_VRAM=1 与 LLAMA_RS_CACHE_VRAM=1）
 powershell -File scripts\serve-qwen4.ps1 -Profile 1M -Ctx 1048576 -CacheMib 2048 -Ubatch 128
 ```
 
 等价的 `.cmd`：`scripts\run-32k-fast.cmd`、`scripts\run-64k-fast.cmd`、`scripts\run-1m.cmd`
 （可用环境变量 `LLAMA_SERVER` / `QWEN4_MODEL` 覆盖路径）。
+
+### 第二轮补丁的开关（全部是环境变量，默认关闭）
+
+| 变量 | 作用 | 测得收益 |
+|---|---|---|
+| `LLAMA_IDX_KV_VRAM=1` | 稀疏索引器 KV 留在显存 | 1M 档 1.8 → 24 t/s |
+| `LLAMA_RS_CACHE_VRAM=1` | 41 层递归状态缓存留在显存 | 64K 档 25 → 57 t/s；1M 档 24 → 43 t/s |
+| `LLAMA_KV_HOST_MAPPED=1` | 主 KV 用零拷贝锁页内存，注意力仍在显卡 | 数值与显存参考路径逐字节一致；1M 档显存/pinned 不够，起不来（§4.3） |
+| `LLAMA_INDEXER_TOP_K=<n>` | 覆盖 DSA 索引器每 token 选中的行数（n 为 4 的倍数） | 1M 档 5K 填充 17.7 → 25.4 t/s（n=512） |
+
+引擎侧改动（4 个文件 / +143 行，**尚未提交**）：
+
+| 文件 | 行数 | 内容 |
+|---|---|---|
+| `ggml/src/ggml-cuda/ggml-cuda.cu` | +91 | 新增 `CUDA_Host_Mapped` 缓冲类型（`cudaHostAlloc(Portable|Mapped)`，host 指针 == device 指针） |
+| `src/llama-kv-cache.cpp` | +33 | `LLAMA_KV_HOST_MAPPED` → KV cache 使用该缓冲类型，失败自动回退 CPU |
+| `src/llama-memory-recurrent.cpp` | +8 | `LLAMA_RS_CACHE_VRAM` → 递归状态缓存无视 `offload`，始终留在显卡 |
+| `src/models/qwen4exp.cpp` | +13 | `LLAMA_INDEXER_TOP_K` → 覆盖 `hparams.indexer_top_k` |
 
 ## 8. 诚实披露
 
@@ -315,7 +476,18 @@ powershell -File scripts\serve-qwen4.ps1 -Profile 1M -Ctx 1048576 -CacheMib 2048
   原因是冷文件缓存 + 同机其他进程抢 PCIe/内存带宽（§6.4）。
   15 轮的中位数只有 **67.8 t/s**，**"94.7 t/s"是观测到的最好成绩，不是稳定值**。
   作为对照，`--spec-draft-n-max 2` 的 14 轮中位数是 **71.8 t/s**、区间 71.0–78.3，更稳但峰值更低。
+- **第二轮的扫描脚本用了 `-lv 5`**（会打印每次请求的详细日志），可能轻微压低数字；
+  §5 的填充量曲线是**单轮**测量，没有做多轮中位数，请按这个口径理解。
 - **100 t/s 未达成**，差 5.3%；三条破百路线均已实测未果（§6）。
+  第二轮把 1M 档从 24 抬到 43 t/s，**离 100 t/s 仍然差 2.3 倍**，
+  而这个差距在 1M 填充态下还要再乘 2~4（填充量衰减）。
+- **零拷贝 KV（`LLAMA_KV_HOST_MAPPED=1`）在本机 1M 档还起不来**：
+  显存差 ~500 MiB（把 MoE 缓存压到 512 MiB 才能起），
+  锁页内存池也差 2048 MiB（MTP 草稿上下文的 KV 申请失败，草稿注意力回落 CPU）。
+  它是**打通「1M 档注意力留在显卡」的必要机制**，但本机 8GB 显存 + 31.8GB 内存还差一档；
+  有 16GB 显存或 64GB 内存的机器才可能把它跑起来。
+- **`LLAMA_INDEXER_TOP_K` 是召回换速度**：本报告只测了速度，**没有在 top_k=512/256 下复跑 needle 验收**，
+  改这个值前请先跑一次 `scripts\needle_long.py` 自查。
 - **极速档用的是 UD-IQ1_S（最快量化），智商有代价**：自动判分 7 题通过 **4 题**
   （`multistep_arith` 算成 11151、`counting` 数错、`needle_haystack` 直接拒答「口令」；
   `code_merge_intervals` / `strict_json` / `state_tracking` / `exact_4_bullets` 通过）。

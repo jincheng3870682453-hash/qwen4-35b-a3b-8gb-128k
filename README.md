@@ -5,11 +5,14 @@ on a single **RTX 4060 8 GB** and **32 GB of system RAM**.
 
 ## 2026-12-12 — attacking "1M context AND 100+ tok/s"
 
-Three mechanisms pushed the 32K profile from **42.40 to 89–93 tok/s** and made the 1M profile usable.
+Three mechanisms pushed the 32K profile from **42.40 to 89–93 tok/s** and made the 1M profile usable;
+a second round found four more and took the 1M profile from **24 to 43 tok/s (+79%)**.
 Full measurements, mechanism analysis and the patch: **[docs/1M-SPEED.zh-CN.md](docs/1M-SPEED.zh-CN.md)**.
 
 **Outcome: 1M context works (needle retrieval PASS), 100 tok/s was not reached.** The best
 measured decode on this box is **94.7 tok/s** at a 64K window (92.7 tok/s at 32K) — 5.3% short.
+The 1M profile measures **42.5 / 43.5 / 43.6 tok/s** with an empty context (3 rounds) and
+9.55 tok/s once 42,630 tokens are loaded.
 Three routes to 100+ were measured and none beat plain MTP self-speculation: `ngram-cache`
 speculation, deeper MTP drafts (`--spec-draft-n-max 2/3`) and the Q4_K_M high-quality profile
 (which cannot even start with this recipe — see §6 of the report).
@@ -20,6 +23,9 @@ speculation, deeper MTP drafts (`--spec-draft-n-max 2/3`) and the Q4_K_M high-qu
 | **MTP self-speculation** | `--spec-type draft-mtp` | The model ships its own `blk.40.nextn.*` head — **no extra weights**. Draft acceptance **100% (746/746)**, mean length 2.00. |
 | **MTP block stays on the GPU** | `-ncmoe 39` | Keeps the draft block's experts in VRAM: **84.3 → 92.7 tok/s**. |
 | **Indexer stays in VRAM** | `LLAMA_IDX_KV_VRAM=1` (6-line patch) | At 1M the main KV can live in host RAM while the per-token sparse index scan still runs on the GPU. |
+| **Recurrent state stays in VRAM** | `LLAMA_RS_CACHE_VRAM=1` (8-line patch, round 2) | `-nkvo` drags the 41-layer recurrent state into host RAM too, costing hundreds of CPU↔GPU syncs per token: **64K 25 → 57 tok/s, 1M 24 → 43 tok/s**. |
+| **Zero-copy host KV** | `LLAMA_KV_HOST_MAPPED=1` (~90-line CUDA patch, round 2) | The main KV stays in host RAM while the attention kernel still runs on the GPU; output is **byte-identical** to the KV-in-VRAM reference path. It does not fit in this box's VRAM/pinned pool at 1M yet. |
+| **Tunable sparse row count** | `LLAMA_INDEXER_TOP_K=512` (13-line patch, round 2) | Recall-for-speed dial: at a 5K-token fill **17.7 → 25.4 tok/s**. |
 
 Fastest recipe (64K window, measured 89.9 / 94.7 tok/s):
 
@@ -39,6 +45,12 @@ Ready-made launchers: `scripts/run-64k-fast.cmd`, `scripts/run-32k-fast.cmd`, `s
 ---
 
 ## Below: the 2026-12-06 version (first working 1M context)
+
+> ⚠️ **Everything below is the 2026-12-06 snapshot. Three of its "five things that will bite you"
+> were later disproved by measurement** — the MoE VRAM cache *is* a win (+80%),
+> MTP self-speculation *is* a win (+43%), and the KV in host RAM is fine once the
+> recurrent state cache is kept in VRAM (1M profile: 24 → 43 tok/s).
+> See [docs/1M-SPEED.zh-CN.md](docs/1M-SPEED.zh-CN.md) for the current numbers.
 
 **42.40 tok/s decode at 32K** (the previous recipe here managed 21–24 tok/s), and a
 **1,048,576-token context that actually loads and generates**.
