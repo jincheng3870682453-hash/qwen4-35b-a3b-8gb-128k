@@ -3,6 +3,34 @@
 Running **Qwen4-35B-A3B** (256 experts per layer, 8 active per token, 3.8B active params)
 on a single **RTX 4060 8 GB** and **32 GB of system RAM**.
 
+## 2026-12-12 — attacking "1M context AND 100+ tok/s"
+
+Three mechanisms pushed the 32K profile from **42.40 to 83–90 tok/s** and made the 1M profile usable.
+Full measurements, mechanism analysis and the patch: **[docs/1M-SPEED.zh-CN.md](docs/1M-SPEED.zh-CN.md)**.
+
+| Mechanism | Flags | Effect |
+|---|---|---|
+| **Expert-level VRAM cache** | `--moe-cache-mib 4096 -lm none` | 128K decode **29.3 → 52 tok/s (+80%)**. `-lm none` is mandatory: it pins the host experts so uploads run at full PCIe speed. |
+| **MTP self-speculation** | `--spec-type draft-mtp` | The model ships its own `blk.40.nextn.*` head — **no extra weights**. Draft acceptance **100% (199/199)**, mean length 2.00. |
+| **Indexer stays in VRAM** | `LLAMA_IDX_KV_VRAM=1` (6-line patch) | At 1M the main KV can live in host RAM while the per-token sparse index scan still runs on the GPU. |
+
+Fastest recipe (32K):
+
+```bash
+llama-server \
+  -m Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf \
+  --alias qwen4-35b --jinja -fa on \
+  -ngl 99 -t 12 \
+  -cmoe --moe-cache-mib 4096 -lm none \
+  --spec-type draft-mtp --spec-draft-n-max 1 \
+  -c 32768 -np 1 -ctk q4_0 -ctv q4_0 \
+  --no-context-shift --host 127.0.0.1 --port 8080
+```
+
+---
+
+## Below: the 2026-12-06 version (first working 1M context)
+
 **42.40 tok/s decode at 32K** (the previous recipe here managed 21–24 tok/s), and a
 **1,048,576-token context that actually loads and generates**.
 

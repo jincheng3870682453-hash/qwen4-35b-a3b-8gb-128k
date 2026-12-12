@@ -2,7 +2,35 @@
 
 **RTX 4060 8 GB + 32 GB 内存**，跑 **Qwen4-35B-A3B**（每层 256 专家、每 token 激活 8 个、3.8B 激活参数）。
 
-32K 上下文下 **42.40 tok/s 解码**（本仓库上一版配方只有 21–24 tok/s），
+## 2026-12-12 更新：「1M 上下文 + 破百速度」攻击战报
+
+三个新机制把 32K 档解码从 **42.40 推到 83~90 tok/s**，1M 档从 14.10 tok/s 推到一个可用区间。
+完整实测、机理与补丁见 **[docs/1M-SPEED.zh-CN.md](docs/1M-SPEED.zh-CN.md)**。
+
+| 新机制 | 参数 | 效果 |
+|---|---|---|
+| **专家级 VRAM 缓存** | `--moe-cache-mib 4096 -lm none` | 128K 档 decode **29.3 → 52 tok/s（+80%）**；`-lm none` 不能省（主存专家要 pin 住） |
+| **MTP 自投机解码** | `--spec-type draft-mtp` | 模型自带 `blk.40.nextn.*` 头，**零额外权重**，草稿接受率 **100%（199/199）**，均长 2.00 |
+| **索引器留在显存** | `LLAMA_IDX_KV_VRAM=1`（本次 6 行补丁） | 1M 档主 KV 可落内存，稀疏索引扫描仍在显卡上 |
+
+最快配方（32K）：
+
+```bash
+llama-server \
+  -m Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf \
+  --alias qwen4-35b --jinja -fa on \
+  -ngl 99 -t 12 \
+  -cmoe --moe-cache-mib 4096 -lm none \
+  --spec-type draft-mtp --spec-draft-n-max 1 \
+  -c 32768 -np 1 -ctk q4_0 -ctv q4_0 \
+  --no-context-shift --host 127.0.0.1 --port 8080
+```
+
+---
+
+## 以下为 2026-12-06 版本（1M 上下文首次跑通）
+
+32K 上下文下 **42.40 tok/s 解码**（那一版配方只有 21–24 tok/s），
 而且 **1,048,576 token 的上下文真的能装载、能出字**。
 
 下面每个数字都是单机实测，不是估算。
