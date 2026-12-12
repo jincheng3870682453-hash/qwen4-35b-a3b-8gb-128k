@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 # Consolidate every sweep CSV into markdown tables for the report.
 # PowerShell 5.1 Tee-Object writes UTF-16LE, so detect the BOM.
+# The paired sweeps (scan16/scan17) use a different column layout, so the
+# timing block is located by content instead of by a fixed column index.
 import os, re
 
 FILES = ["scan3.csv", "scan6.csv", "scan7.csv", "scan8.csv", "scan9.csv",
-         "scan10.csv", "scan11.csv", "final_matrix2.csv"]
+         "scan10.csv", "scan11.csv", "final_matrix2.csv",
+         "scan12.csv", "scan13.csv", "scan14.csv", "scan15.csv",
+         "scan16.csv", "scan17.csv"]
 BASE = r"D:\llm\work"
 
 def read_text(path):
@@ -22,16 +26,28 @@ def parse(fn):
     rows = []
     for line in read_text(path).splitlines():
         parts = line.split("\t")
-        if len(parts) < 3 or "decode=" not in parts[2]:
+        ti = next((i for i, p in enumerate(parts) if "decode=" in p), None)
+        if ti is None:
             continue
-        dec = [float(m) for m in re.findall(r"decode=([0-9.]+)", parts[2])]
-        pre = [float(m) for m in re.findall(r"prefill=([0-9.]+)", parts[2])]
-        gen = [int(m) for m in re.findall(r"gen=([0-9]+)", parts[2])]
-        ctx = parts[1].replace("ctx=", "")
-        gpu = parts[3].replace("GPU=", "").strip() if len(parts) > 3 else ""
+        timing = parts[ti]
+        dec = [float(m) for m in re.findall(r"decode=([0-9.]+)", timing)]
+        pre = [float(m) for m in re.findall(r"prefill=([0-9.]+)", timing)]
+        gen = [int(m) for m in re.findall(r"gen=([0-9]+)", timing)]
         if not dec:
             continue
-        rows.append({"tag": parts[0], "ctx": ctx, "avg": sum(dec)/len(dec),
+        tag = parts[1] if parts[0] == "ROUND" else parts[0]
+        mctx = re.search(r"ctx=(\d+)", line)
+        if mctx:
+            ctx = mctx.group(1)
+        else:
+            mtag = re.search(r"(\d+)k", tag, re.I)
+            ctx = str(int(mtag.group(1)) * 1024) if mtag else "?"
+        gpu = ""
+        for p in parts[ti + 1:]:
+            if p.startswith("GPU=") or p.startswith("GPU["):
+                gpu = p.replace("GPU=", "").replace("GPU[", "").replace("]", "").strip()
+                break
+        rows.append({"tag": tag, "ctx": ctx, "avg": sum(dec)/len(dec),
                      "lo": min(dec), "hi": max(dec), "n": len(dec),
                      "pre": sum(pre)/len(pre) if pre else 0.0,
                      "gen": max(gen) if gen else 0, "gpu": gpu})

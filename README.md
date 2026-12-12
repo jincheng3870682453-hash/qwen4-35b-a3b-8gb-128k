@@ -5,27 +5,36 @@ on a single **RTX 4060 8 GB** and **32 GB of system RAM**.
 
 ## 2026-12-12 — attacking "1M context AND 100+ tok/s"
 
-Three mechanisms pushed the 32K profile from **42.40 to 83–90 tok/s** and made the 1M profile usable.
+Three mechanisms pushed the 32K profile from **42.40 to 89–93 tok/s** and made the 1M profile usable.
 Full measurements, mechanism analysis and the patch: **[docs/1M-SPEED.zh-CN.md](docs/1M-SPEED.zh-CN.md)**.
+
+**Outcome: 1M context works (needle retrieval PASS), 100 tok/s was not reached.** The best
+measured decode on this box is **94.7 tok/s** at a 64K window (92.7 tok/s at 32K) — 5.3% short.
+Three routes to 100+ were measured and none beat plain MTP self-speculation: `ngram-cache`
+speculation, deeper MTP drafts (`--spec-draft-n-max 2/3`) and the Q4_K_M high-quality profile
+(which cannot even start with this recipe — see §6 of the report).
 
 | Mechanism | Flags | Effect |
 |---|---|---|
 | **Expert-level VRAM cache** | `--moe-cache-mib 4096 -lm none` | 128K decode **29.3 → 52 tok/s (+80%)**. `-lm none` is mandatory: it pins the host experts so uploads run at full PCIe speed. |
-| **MTP self-speculation** | `--spec-type draft-mtp` | The model ships its own `blk.40.nextn.*` head — **no extra weights**. Draft acceptance **100% (199/199)**, mean length 2.00. |
+| **MTP self-speculation** | `--spec-type draft-mtp` | The model ships its own `blk.40.nextn.*` head — **no extra weights**. Draft acceptance **100% (746/746)**, mean length 2.00. |
+| **MTP block stays on the GPU** | `-ncmoe 39` | Keeps the draft block's experts in VRAM: **84.3 → 92.7 tok/s**. |
 | **Indexer stays in VRAM** | `LLAMA_IDX_KV_VRAM=1` (6-line patch) | At 1M the main KV can live in host RAM while the per-token sparse index scan still runs on the GPU. |
 
-Fastest recipe (32K):
+Fastest recipe (64K window, measured 89.9 / 94.7 tok/s):
 
 ```bash
 llama-server \
   -m Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf \
   --alias qwen4-35b --jinja -fa on \
-  -ngl 99 -t 12 \
-  -cmoe --moe-cache-mib 4096 -lm none \
+  -ngl 99 -t 12 -ncmoe 39 -ctxcp 0 \
+  --moe-cache-mib 4096 -lm none \
   --spec-type draft-mtp --spec-draft-n-max 1 \
-  -c 32768 -np 1 -ctk q4_0 -ctv q4_0 \
+  -c 65536 -np 1 -ctk q4_0 -ctv q4_0 \
   --no-context-shift --host 127.0.0.1 --port 8080
 ```
+
+Ready-made launchers: `scripts/run-64k-fast.cmd`, `scripts/run-32k-fast.cmd`, `scripts/run-1m.cmd`.
 
 ---
 

@@ -4,27 +4,34 @@
 
 ## 2026-12-12 更新：「1M 上下文 + 破百速度」攻击战报
 
-三个新机制把 32K 档解码从 **42.40 推到 83~90 tok/s**，1M 档从 14.10 tok/s 推到一个可用区间。
+三个新机制把 32K 档解码从 **42.40 推到 89~93 tok/s**，1M 档从 14.10 tok/s 推到一个可用区间。
 完整实测、机理与补丁见 **[docs/1M-SPEED.zh-CN.md](docs/1M-SPEED.zh-CN.md)**。
+
+**结果：1M 上下文可用（needle 检索通过），但 100 tok/s 没有达成。**
+本机实测上限是 64K 窗口的 **94.7 tok/s**（32K 窗口 92.7 tok/s），差 5.3%。
+破百的三条候选路线（ngram 投机、加深 MTP 草稿、Q4_K_M 高智商档）**全部实测过、全部没有超过 MTP 自投机**。
 
 | 新机制 | 参数 | 效果 |
 |---|---|---|
 | **专家级 VRAM 缓存** | `--moe-cache-mib 4096 -lm none` | 128K 档 decode **29.3 → 52 tok/s（+80%）**；`-lm none` 不能省（主存专家要 pin 住） |
-| **MTP 自投机解码** | `--spec-type draft-mtp` | 模型自带 `blk.40.nextn.*` 头，**零额外权重**，草稿接受率 **100%（199/199）**，均长 2.00 |
+| **MTP 自投机解码** | `--spec-type draft-mtp` | 模型自带 `blk.40.nextn.*` 头，**零额外权重**，草稿接受率 **100%（746/746）**，均长 2.00 |
+| **MTP 块留在显卡** | `-ncmoe 39` | 草稿块的专家不落 CPU：**84.3 → 92.7 tok/s** |
 | **索引器留在显存** | `LLAMA_IDX_KV_VRAM=1`（本次 6 行补丁） | 1M 档主 KV 可落内存，稀疏索引扫描仍在显卡上 |
 
-最快配方（32K）：
+最快配方（64K 窗口，实测 89.9 / 94.7 tok/s）：
 
 ```bash
 llama-server \
   -m Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf \
   --alias qwen4-35b --jinja -fa on \
-  -ngl 99 -t 12 \
-  -cmoe --moe-cache-mib 4096 -lm none \
+  -ngl 99 -t 12 -ncmoe 39 -ctxcp 0 \
+  --moe-cache-mib 4096 -lm none \
   --spec-type draft-mtp --spec-draft-n-max 1 \
-  -c 32768 -np 1 -ctk q4_0 -ctv q4_0 \
+  -c 65536 -np 1 -ctk q4_0 -ctv q4_0 \
   --no-context-shift --host 127.0.0.1 --port 8080
 ```
+
+现成启动脚本：`scripts/run-64k-fast.cmd`、`scripts/run-32k-fast.cmd`、`scripts/run-1m.cmd`。
 
 ---
 
